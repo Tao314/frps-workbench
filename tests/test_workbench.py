@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -84,6 +85,28 @@ class PureFunctionTests(unittest.TestCase):
         self.assertEqual(groups[0]["client_ip"], "192.0.2.10")
         self.assertEqual(len(groups[0]["proxies"]), 1)
 
+    def test_is_ssh_proxy(self):
+        self.assertTrue(wb.is_ssh_proxy({"name": "HOME-ROUTER-SSH"}))
+        self.assertTrue(wb.is_ssh_proxy({"name": "demo-ssh-tunnel"}))
+        self.assertTrue(wb.is_ssh_proxy({"name": "Ssh-Mixed"}))
+        self.assertFalse(wb.is_ssh_proxy({"name": "demo-web"}))
+        self.assertFalse(wb.is_ssh_proxy({"name": ""}))
+        self.assertFalse(wb.is_ssh_proxy({}))
+
+    def test_ssh_command(self):
+        self.assertEqual(wb.ssh_command(6322, "frps.tao314.top"),
+                         "ssh -p 6322 user@frps.tao314.top")
+        self.assertEqual(wb.ssh_command(6222, "frp.example.com"),
+                         "ssh -p 6222 user@frp.example.com")
+
+    def test_classify_response_head(self):
+        self.assertEqual(wb.classify_response_head(b"SSH-2.0-dropbear\r\n"), "ssh")
+        self.assertEqual(wb.classify_response_head(b"HTTP/1.1 200 OK\r\n"), "http")
+        self.assertEqual(wb.classify_response_head(b"HT"), "partial")
+        self.assertEqual(wb.classify_response_head(b"SSH"), "partial")
+        self.assertEqual(wb.classify_response_head(b"\x16\x03\x01\x00\x2a"), "other")
+        self.assertEqual(wb.classify_response_head(b""), "unknown")
+
     def test_parse_toml_masks_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "frps.toml")
@@ -137,7 +160,56 @@ class FakeBackendHandler(BaseHTTPRequestHandler):
             self._reply(404, b"nope")
 
 
-def make_fake_api_handler(backend_port):
+class FakeSshServer:
+    """假 SSH 后端：接受连接后立刻发送 SSH 横幅，从不说 HTTP。"""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        self._stopped = False
+
+    def start(self):
+        threading.Thread(target=self._serve, daemon=True).start()
+        return self
+
+    def _serve(self):
+        while not self._stopped:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _handle(conn):
+        try:
+            conn.sendall(b"SSH-2.0-dropbear_2020.81\r\n")
+            conn.settimeout(5)
+            try:
+                while conn.recv(4096):
+                    pass
+            except OSError:
+                pass
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self._stopped = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def make_fake_api_handler(backend_port, ssh_port=None):
     class FakeApiHandler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -157,14 +229,24 @@ def make_fake_api_handler(backend_port):
                             "clientCounts": 1, "curConns": 1,
                             "totalTrafficIn": 2048, "totalTrafficOut": 4096})
             elif self.path == "/api/proxy/tcp":
-                self._json({"proxies": [{
+                proxies = [{
                     "name": "demo-web", "clientID": "cid-demo",
                     "conf": {"name": "demo-web", "type": "tcp",
                              "remotePort": backend_port, "localIP": "127.0.0.1"},
                     "todayTrafficIn": 100, "todayTrafficOut": 200,
                     "curConns": 1, "status": "online",
                     "lastStartTime": "12-10 10:00:00", "lastCloseTime": "",
-                }]})
+                }]
+                if ssh_port:
+                    proxies.append({
+                        "name": "demo-ssh", "clientID": "cid-demo",
+                        "conf": {"name": "demo-ssh", "type": "tcp",
+                                 "remotePort": ssh_port, "localIP": "127.0.0.1"},
+                        "todayTrafficIn": 0, "todayTrafficOut": 0,
+                        "curConns": 0, "status": "online",
+                        "lastStartTime": "12-10 10:00:00", "lastCloseTime": "",
+                    })
+                self._json({"proxies": proxies})
             elif self.path.startswith("/api/proxy/"):
                 self._json({"proxies": []})
             else:
@@ -182,8 +264,12 @@ class EndToEndTests(unittest.TestCase):
         cls.backend_port = cls.backend.server_address[1]
         threading.Thread(target=cls.backend.serve_forever, daemon=True).start()
 
+        cls.ssh_server = FakeSshServer().start()
+        cls.ssh_port = cls.ssh_server.port
+
         cls.api = ThreadingHTTPServer(("127.0.0.1", 0),
-                                      make_fake_api_handler(cls.backend_port))
+                                      make_fake_api_handler(cls.backend_port,
+                                                            cls.ssh_port))
         cls.api_port = cls.api.server_address[1]
         threading.Thread(target=cls.api.serve_forever, daemon=True).start()
 
@@ -209,6 +295,7 @@ class EndToEndTests(unittest.TestCase):
         cls.server.shutdown()
         cls.api.shutdown()
         cls.backend.shutdown()
+        cls.ssh_server.close()
         cls.tmp.cleanup()
 
     # 小客户端（手动管理 Cookie）
@@ -260,6 +347,12 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("0.72.0", text)
         self.assertIn(str(self.backend_port), text)
 
+        # SSH 类隧道：徽标 + 可复制命令，不给「打开」按钮
+        self.assertIn("demo-ssh", text)
+        self.assertIn("ssh -p %d user@frps.tao314.top" % self.ssh_port, text)
+        self.assertNotIn("/view/%d" % self.ssh_port, text)
+        self.assertNotIn("/tunnel/%d/" % self.ssh_port, text)
+
         # 内嵌视图页
         status, _, body = self.req("GET", "/view/%d" % self.backend_port, cookie=cookie)
         self.assertEqual(status, 200)
@@ -285,6 +378,15 @@ class EndToEndTests(unittest.TestCase):
             "GET", "/tunnel/%d/absredir" % self.backend_port, cookie=cookie)
         self.assertEqual(status, 302)
         self.assertEqual(headers["location"], "/tunnel/%d/home" % self.backend_port)
+
+        # 网关：SSH 后端 -> 友好页（给命令、不转发 SSH 横幅乱码）
+        status, _, body = self.req(
+            "GET", "/tunnel/%d/" % self.ssh_port, cookie=cookie)
+        self.assertIn(status, (200, 502))
+        text = body.decode()
+        self.assertIn("SSH", text)
+        self.assertIn("ssh -p %d" % self.ssh_port, text)
+        self.assertNotIn("dropbear", text)
 
         # 配置页：token 只显示长度、不显示明文
         status, _, body = self.req("GET", "/config", cookie=cookie)

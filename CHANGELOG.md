@@ -9,3 +9,7 @@
 - 发布前小修：修登录页/改密页模板字面 `%`（width:100%）与 `%` 格式化冲突
   导致 GET 渲染断连的 bug；补 GET /login、/change-password 渲染回归测试，
   smoke 增加登录页 GET 渲染检查
+- 发布前小修：SSH 类隧道（名字含 SSH）列表层不再给「打开」按钮，改为 SSH
+  徽标 + 可复制的 `ssh -p <端口> user@<WB_PUBLIC_HOST>` 命令（`WB_PUBLIC_HOST`
+  默认 frps.tao314.top）；网关层增加响应开头嗅探，SSH/非 HTTP 后端返回
+  友好提示页，不再把 SSH 横幅等乱码当网页转发

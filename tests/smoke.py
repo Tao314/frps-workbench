@@ -14,7 +14,7 @@ import threading
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_workbench import FakeBackendHandler, make_fake_api_handler  # noqa: E402
+from test_workbench import FakeBackendHandler, FakeSshServer, make_fake_api_handler  # noqa: E402
 
 APP_PATH = os.path.join(os.path.dirname(__file__), "..", "app", "frps_workbench.py")
 spec = importlib.util.spec_from_file_location("frps_workbench", APP_PATH)
@@ -34,7 +34,10 @@ def main():
     backend = ThreadingHTTPServer(("127.0.0.1", 0), FakeBackendHandler)
     backend_port = backend.server_address[1]
     threading.Thread(target=backend.serve_forever, daemon=True).start()
-    api = ThreadingHTTPServer(("127.0.0.1", 0), make_fake_api_handler(backend_port))
+    ssh_server = FakeSshServer().start()
+    ssh_port = ssh_server.port
+    api = ThreadingHTTPServer(("127.0.0.1", 0),
+                              make_fake_api_handler(backend_port, ssh_port))
     threading.Thread(target=api.serve_forever, daemon=True).start()
 
     tmp = tempfile.mkdtemp()
@@ -85,6 +88,10 @@ def main():
 
     status, _, body = req("GET", "/", cookie=cookie)
     check("overview has demo tunnel", status == 200 and b"demo-web" in body)
+    check("overview marks ssh tunnel",
+          b"demo-ssh" in body
+          and ("ssh -p %d user@frps.tao314.top" % ssh_port).encode() in body
+          and ("/view/%d" % ssh_port).encode() not in body)
 
     status, headers, body = req("GET", "/tunnel/%d/" % backend_port, cookie=cookie)
     check("gateway serves backend", status == 200 and b"fake backend home" in body)
@@ -96,9 +103,16 @@ def main():
     check("gateway rewrites redirect",
           status == 302 and headers.get("location") == "/tunnel/%d/home" % backend_port)
 
+    status, _, body = req("GET", "/tunnel/%d/" % ssh_port, cookie=cookie)
+    check("gateway ssh friendly page",
+          status in (200, 502) and b"SSH" in body
+          and ("ssh -p %d" % ssh_port).encode() in body
+          and b"dropbear" not in body)
+
     server.shutdown()
     api.shutdown()
     backend.shutdown()
+    ssh_server.close()
     print("SMOKE %s (%d failures)" % ("OK" if not FAILURES else "FAILED", len(FAILURES)))
     return 1 if FAILURES else 0
 

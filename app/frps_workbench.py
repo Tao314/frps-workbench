@@ -65,6 +65,7 @@ class Config:
         self.state_path = env.get("WB_STATE_PATH", "/etc/frps-workbench/state.json")
         self.host = env.get("WB_HOST", "127.0.0.1")
         self.port = int(env.get("WB_PORT", "17940"))
+        self.public_host = env.get("WB_PUBLIC_HOST", "frps.tao314.top")
         self.frps_toml_path = env.get("WB_FRPS_TOML", "/etc/frps-workbench/frps.toml")
         self.mock_systemd = env.get("WB_MOCK_SYSTEMD", "") == "1"
         self.frps_unit = env.get("WB_FRPS_UNIT", "frps")
@@ -393,6 +394,69 @@ def is_upgrade_request(headers):
     return bool(upgrade) and "upgrade" in connection.lower()
 
 
+def is_ssh_proxy(proxy):
+    """按隧道名判断 SSH 类隧道（名字含 ssh，不分大小写）。"""
+    return "ssh" in (proxy.get("name") or "").lower()
+
+
+def ssh_command(port, public_host):
+    return "ssh -p %d user@%s" % (int(port), public_host)
+
+
+def classify_response_head(data):
+    """给网关嗅探定性：ssh / http / other / partial（字节不够判断）/ unknown（无数据）。"""
+    if not data:
+        return "unknown"
+    if data.startswith(b"SSH-"):
+        return "ssh"
+    if data.startswith(b"HTTP/"):
+        return "http"
+    if b"SSH-".startswith(data) or b"HTTP/".startswith(data):
+        return "partial"
+    return "other"
+
+
+def sniff_response_head(sock, timeout=2.0):
+    """窥探（MSG_PEEK，不消费）后端响应开头，给非 HTTP 后端兜底。
+
+    返回 ssh / http / other / unknown。unknown 表示在超时内没拿到
+    足够信息，交给后续正常 HTTP 流程处理（慢后端不受影响）。
+    """
+    sock.settimeout(timeout)
+    deadline = time.time() + timeout
+    while True:
+        try:
+            data = sock.recv(64, socket.MSG_PEEK)
+        except (socket.timeout, OSError):
+            return "unknown"
+        kind = classify_response_head(data)
+        if kind != "partial":
+            return kind
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return "unknown"
+        ready, _, _ = select.select([sock], [], [], remaining)
+        if not ready:
+            return "unknown"
+
+
+def ssh_notice_body(port, public_host):
+    cmd = ssh_command(port, public_host)
+    return ("<div class='card'><h2>这条隧道是 SSH 服务</h2>"
+            "<p>隧道 %d 的后端是 SSH 服务，不是网页，不能在浏览器里打开。</p>"
+            "<p>请在终端里用这条命令连接：</p>"
+            "<p><code>%s</code></p>"
+            "<p class='muted'>把命令里的 user 换成实际登录账号。</p></div>"
+            % (int(port), html.escape(cmd)))
+
+
+def non_http_notice_body(port):
+    return ("<div class='card'><h2>无法在浏览器打开</h2>"
+            "<p>后端没有返回网页内容，这条隧道可能不是 HTTP 服务（隧道 %d）。</p>"
+            "<p class='muted'>如果它是 SSH 或其他协议的服务，请用对应的客户端连接。</p></div>"
+            % int(port))
+
+
 # ---------------------------------------------------------------- frps.toml 只读解析
 
 def parse_frps_toml(path):
@@ -490,6 +554,7 @@ input[type=text], input[type=password] { width:100%; padding:8px 10px; border:1p
 .login-box { max-width:360px; margin:80px auto; }
 pre.log { background:#101828; color:#D0D5DD; padding:12px; border-radius:8px; overflow:auto;
   font-size:12px; max-height:420px; white-space:pre-wrap; }
+code { background:#F2F4F7; border:1px solid #EAECF0; border-radius:6px; padding:1px 6px; font-size:12px; }
 .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; background:#EEF4FF; color:#2563EB; }
 .tag.off { background:#FEF3F2; color:#DC2626; }
 iframe.tunnel { width:100%; height:calc(100vh - 130px); border:1px solid #EAECF0; border-radius:12px; background:#fff; }
@@ -745,7 +810,14 @@ class Handler(BaseHTTPRequestHandler):
                 status = ("<span class='tag'>在线</span>" if proxy["status"] == "online"
                           else "<span class='tag off'>%s</span>" % html.escape(proxy["status"] or "离线"))
                 open_btn = ""
-                if proxy["remote_port"]:
+                if proxy["remote_port"] and is_ssh_proxy(proxy):
+                    cmd = ssh_command(proxy["remote_port"], self.wb.config.public_host)
+                    open_btn = ("<span class='tag'>SSH</span> <code>%s</code> "
+                                "<button class='btn secondary' type='button' "
+                                "onclick=\"navigator.clipboard.writeText('%s')\">复制</button> "
+                                "<span class='muted'>把 user 换成实际账号</span>"
+                                % (html.escape(cmd), cmd))
+                elif proxy["remote_port"]:
                     open_btn = ("<a class='btn secondary' href='/view/%d'>在工作台打开</a> "
                                 "<a class='btn secondary' target='_blank' href='/tunnel/%d/'>新标签打开</a>"
                                 % (proxy["remote_port"], proxy["remote_port"]))
@@ -890,7 +962,19 @@ class Handler(BaseHTTPRequestHandler):
         headers["Host"] = "%s:%d" % (target_host, port)
         conn = http.client.HTTPConnection(target_host, port, timeout=15)
         try:
+            sock = socket.create_connection((target_host, port), timeout=15)
+            conn.sock = sock
             conn.request(self.command, upstream_path, body=body, headers=headers)
+            kind = sniff_response_head(sock, timeout=2.0)
+            if kind == "ssh":
+                self._send(502, page("SSH 隧道",
+                                     ssh_notice_body(port,
+                                                     self.wb.config.public_host)))
+                return
+            if kind == "other":
+                self._send(502, page("无法打开", non_http_notice_body(port)))
+                return
+            sock.settimeout(15)
             resp = conn.getresponse()
             resp_body = resp.read()
         except Exception as exc:
