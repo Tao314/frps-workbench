@@ -522,6 +522,20 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("<span class='mi-count'>2</span>", menu)  # demo 两条隧道
         self.assertIn("<span class='mi-count'>1</span>", menu)  # other 一条
 
+        # 总览卡片顶部、统计网格上方还有一排客户端入口 chip（与菜单同款，
+        # 方便手机上不用横滑菜单就能进客户端）：顺序断言入口区在统计区之前，
+        # 全部 fixture 客户端链接齐全，且只放名称+隧道数、不带 IP
+        chips_at = text.find("class='chips'")
+        stats_at = text.find("kv stats")
+        self.assertTrue(0 <= chips_at < stats_at)
+        chips_html = text[chips_at:stats_at]
+        self.assertIn("/client/cid-demo", chips_html)
+        self.assertIn("/client/cid-other", chips_html)
+        self.assertIn(">demo</span>", chips_html)
+        self.assertIn(">other</span>", chips_html)
+        self.assertNotIn("203.0.113.10", chips_html)
+        self.assertNotIn("203.0.113.20", chips_html)
+
         # 客户端详情页：只列自己的隧道，信息卡字段齐全
         status, _, body = self.req("GET", "/client/cid-demo", cookie=cookie)
         self.assertEqual(status, 200)

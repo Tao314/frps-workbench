@@ -728,6 +728,15 @@ iframe.tunnel { width:100%; height:calc(100vh - 130px); border:1px solid #EAECF0
 .sidebar .mi-name { font-size:14px; white-space:nowrap; }
 .sidebar .mi-count { margin-left:auto; font-size:11px; color:#667085; background:#F2F4F7;
   border-radius:999px; padding:0 6px; line-height:1.7; font-weight:400; }
+.chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+.chips .mi { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:8px;
+  color:#344054; background:#F9FAFB; border:1px solid #EAECF0; }
+.chips .mi:hover { background:#EEF4FF; }
+.chips .mi .dot { flex:0 0 8px; width:8px; height:8px; border-radius:50%; background:#98A2B3; }
+.chips .mi .dot.on { background:#07845B; }
+.chips .mi-name { font-size:14px; white-space:nowrap; }
+.chips .mi-count { font-size:11px; color:#667085; background:#F2F4F7;
+  border-radius:999px; padding:0 6px; line-height:1.7; }
 .main { flex:1; min-width:0; padding:16px; }
 @media (max-width: 760px) {
   .layout { flex-direction:column; }
@@ -984,22 +993,27 @@ class Handler(BaseHTTPRequestHandler):
         self._redirect("/")
 
     # --- 菜单与共用渲染
+    @staticmethod
+    def _client_chip(group, active=False):
+        """客户端入口 chip：状态点 + 名称 + 隧道数徽标（不带 IP）。
+        菜单与总览卡片顶部共用同一份渲染，保证两处样式一致。"""
+        dot = "on" if group["client_online"] else "off"
+        return ("<a class='mi%s' href='/client/%s'>"
+                "<span class='dot %s'></span>"
+                "<span class='mi-name'>%s</span>"
+                "<span class='mi-count'>%d</span></a>" % (
+                    " active" if active else "",
+                    quote(group["client_id"], safe=""), dot,
+                    html.escape(group["display_name"]),
+                    len(group["proxies"])))
+
     def _menu_html(self, active=""):
         items = ["<a class='mi%s' href='/'>总览</a>"
                  % (" active" if active == "overview" else "")]
         for snap in self.wb.snapshot():
             for group in snap["groups"]:
-                cid = group["client_id"]
-                cls = " active" if active == "client:" + cid else ""
-                dot = "on" if group["client_online"] else "off"
-                items.append(
-                    "<a class='mi%s' href='/client/%s'>"
-                    "<span class='dot %s'></span>"
-                    "<span class='mi-name'>%s</span>"
-                    "<span class='mi-count'>%d</span></a>" % (
-                        cls, quote(cid, safe=""), dot,
-                        html.escape(group["display_name"]),
-                        len(group["proxies"])))
+                items.append(self._client_chip(
+                    group, active == "client:" + group["client_id"]))
         items.append("<a class='mi%s' href='/manage'>frps 管控</a>"
                      % (" active" if active == "manage" else ""))
         items.append("<a class='mi%s' href='/config'>配置</a>"
@@ -1078,10 +1092,16 @@ class Handler(BaseHTTPRequestHandler):
                       html.escape(str(info.get("curConns", 0))),
                       fmt_bytes(info.get("totalTrafficIn")),
                       fmt_bytes(info.get("totalTrafficOut"))))
-            # 总览只留统计卡：客户端已做成菜单、隧道在各客户端详情页看，
-            # 这里不再重复渲染客户端表/隧道表（同一信息只出现一次）。
-            cards.append("<div class='card'><h2>%s</h2>%s</div>"
-                         % (html.escape(inst.name), kv))
+            # 总览只留统计卡：隧道在各客户端详情页看，这里不再重复渲染
+            # 隧道表（同一信息只出现一次）。但客户端入口除菜单外，在卡片
+            # 顶部、统计网格上方再放一排 chip（手机菜单要横滑会被截断，
+            # 这里换行排满、不用横滑，几个客户端一眼全看到）。
+            entries = ""
+            if groups:
+                entries = ("<div class='chips'>%s</div>" % "".join(
+                    self._client_chip(g) for g in groups))
+            cards.append("<div class='card'><h2>%s</h2>%s%s</div>"
+                         % (html.escape(inst.name), entries, kv))
         self._send(200, self._render("总览", "".join(cards), sess, active="overview"))
 
     # --- 客户端详情

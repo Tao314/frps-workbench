@@ -95,6 +95,15 @@ def main():
           and b"class='tbl-wrap'" not in body)
     check("menu lists clients",
           b"/client/cid-demo" in body and b"/client/cid-other" in body)
+    chips_at = body.find(b"class='chips'")
+    stats_at = body.find(b"kv stats")
+    chips_html = body[chips_at:stats_at] if 0 <= chips_at < stats_at else b""
+    check("overview card-top client entries (before stats, no ip)",
+          chips_html != b""
+          and b"/client/cid-demo" in chips_html
+          and b"/client/cid-other" in chips_html
+          and b"203.0.113.10" not in chips_html
+          and b"203.0.113.20" not in chips_html)
     sidebar = body.split(b"<aside class='sidebar'>", 1)[1].split(b"</aside>", 1)[0]
     check("menu items simplified (no ip, count badge)",
           b"203.0.113.10" not in sidebar and b"203.0.113.20" not in sidebar
