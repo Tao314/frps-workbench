@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, quote
+from urllib.parse import urlparse, parse_qs, quote, unquote
 
 APP_VERSION = "0.1.0"
 
@@ -216,10 +216,17 @@ class StateStore:
 # ---------------------------------------------------------------- frps API 客户端
 
 class FrpsClient:
-    """按实例封装的 frps API 客户端（Basic Auth，只读）。"""
+    """按实例封装的 frps API 客户端（Basic Auth，只读）。
+
+    优先用 v2 API（/api/v2/*，客户端详情齐全）；v2 整体失败时回退 v1。
+    """
+
+    V2_TTL = 5  # v2 快照缓存秒数，避免每个页面请求都打三件套
 
     def __init__(self, instance):
         self.instance = instance
+        self._v2_at = 0.0
+        self._v2_data = None  # (info, proxies)；整体失败为 False
 
     def _get_json(self, path):
         parsed = urlparse(self.instance.api_base)
@@ -238,11 +245,43 @@ class FrpsClient:
         finally:
             conn.close()
 
+    def _fetch_v2(self):
+        """拉 v2 三件套并组装 (info, proxies)；任一失败整体回退（返回 None）。"""
+        now = time.time()
+        if self._v2_data is not None and now - self._v2_at < self.V2_TTL:
+            return self._v2_data or None
+        try:
+            info = build_v2_info(unwrap_v2(self._get_json("/api/v2/system/info")))
+            clients_raw = unwrap_v2(self._get_json("/api/v2/clients")) or {}
+            clients = {}
+            for item in clients_raw.get("items") or []:
+                client = normalize_v2_client(item)
+                if client["client_id"]:
+                    clients[client["client_id"]] = client
+            proxies_raw = unwrap_v2(
+                self._get_json("/api/v2/proxies?page=1&pageSize=200")) or {}
+            proxies = [normalize_v2_proxy(item, clients)
+                       for item in proxies_raw.get("items") or []]
+            self._v2_data = (info, proxies)
+        except Exception:
+            self._v2_data = False
+        self._v2_at = now
+        return self._v2_data or None
+
     def serverinfo(self):
+        v2 = self._fetch_v2()
+        if v2:
+            return v2[0]
         return self._get_json("/api/serverinfo")
 
     def proxies(self):
-        """合并各类型隧道；某类型接口失败/为空则跳过。"""
+        v2 = self._fetch_v2()
+        if v2:
+            return v2[1]
+        return self._proxies_v1()
+
+    def _proxies_v1(self):
+        """v1：合并各类型隧道；某类型接口失败/为空则跳过。"""
         result = []
         for ptype in PROXY_TYPES:
             try:
@@ -252,6 +291,87 @@ class FrpsClient:
             for raw in (data or {}).get("proxies") or []:
                 result.append(normalize_proxy(raw, ptype))
         return result
+
+
+def unwrap_v2(payload):
+    """v2 响应带 data 信封时取 data；没有信封就原样返回。"""
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        return payload["data"]
+    return payload
+
+
+def fmt_unix_time(ts):
+    try:
+        ts = int(ts)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    return time.strftime("%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def build_v2_info(data):
+    """把 v2 /system/info 组装成与 v1 serverinfo 同名的键，供页面共用。"""
+    data = data or {}
+    config = data.get("config") or {}
+    status = data.get("status") or {}
+    return {
+        "version": data.get("version") or "",
+        "bindPort": config.get("bindPort"),
+        "vhostHTTPPort": config.get("vhostHTTPPort"),
+        "vhostHTTPSPort": config.get("vhostHTTPSPort"),
+        "maxPoolCount": config.get("maxPoolCount"),
+        "clientCounts": status.get("clientCounts"),
+        "curConns": status.get("curConns"),
+        "totalTrafficIn": status.get("totalTrafficIn"),
+        "totalTrafficOut": status.get("totalTrafficOut"),
+        "proxyTypeCount": status.get("proxyTypeCount") or {},
+    }
+
+
+def normalize_v2_client(item):
+    item = item or {}
+    return {
+        "client_id": item.get("clientID") or "",
+        "client_ip": item.get("clientIP") or "",
+        "client_version": item.get("version") or "",
+        "client_hostname": item.get("hostname") or "",
+        "client_user": item.get("user") or "",
+        "client_online": bool(item.get("online")),
+        "client_since": fmt_unix_time(
+            item.get("lastConnectedAt") or item.get("firstConnectedAt")),
+        "client_first_seen": fmt_unix_time(item.get("firstConnectedAt")),
+    }
+
+
+def normalize_v2_proxy(item, clients_by_id):
+    item = item or {}
+    spec = item.get("spec") or {}
+    ptype = spec.get("type") or ""
+    sub = spec.get(ptype) or {} if ptype else {}
+    status = item.get("status") or {}
+    phase = status.get("phase") or ""
+    client = (clients_by_id or {}).get(item.get("clientID") or "") or {}
+    return {
+        "name": item.get("name") or "",
+        "type": ptype,
+        "remote_port": sub.get("remotePort"),
+        "local_ip": "",
+        "client_id": item.get("clientID") or "",
+        "client_ip": client.get("client_ip") or "",
+        "client_version": client.get("client_version") or "",
+        "client_hostname": client.get("client_hostname") or "",
+        "client_user": client.get("client_user") or item.get("user") or "",
+        "client_online": client.get("client_online"),
+        "client_since": client.get("client_since") or "",
+        "client_first_seen": client.get("client_first_seen") or "",
+        "today_in": status.get("todayTrafficIn") or 0,
+        "today_out": status.get("todayTrafficOut") or 0,
+        "cur_conns": status.get("curConns") or 0,
+        "status": "online" if phase in ("running", "online") else phase,
+        "last_start": fmt_unix_time(status.get("lastStartAt")),
+        "last_close": fmt_unix_time(status.get("lastCloseAt")),
+    }
 
 
 def normalize_proxy(raw, ptype):
@@ -266,6 +386,10 @@ def normalize_proxy(raw, ptype):
         "client_ip": client_info.get("ip") or "",
         "client_version": client_info.get("version") or "",
         "client_hostname": client_info.get("hostname") or "",
+        "client_user": "",
+        "client_online": None,
+        "client_since": "",
+        "client_first_seen": "",
         "today_in": raw.get("todayTrafficIn") or 0,
         "today_out": raw.get("todayTrafficOut") or 0,
         "cur_conns": raw.get("curConns") or 0,
@@ -273,6 +397,23 @@ def normalize_proxy(raw, ptype):
         "last_start": raw.get("lastStartTime") or "",
         "last_close": raw.get("lastCloseTime") or "",
     }
+
+
+def client_display_name(names, client_id):
+    """客户端显示名：隧道名的公共前缀（到最后一个 - 为止），无则 clientID 前 8 位。"""
+    names = [n for n in names if n]
+    if names:
+        prefix = names[0]
+        for name in names[1:]:
+            i = 0
+            while i < len(prefix) and i < len(name) and prefix[i] == name[i]:
+                i += 1
+            prefix = prefix[:i]
+        if "-" in prefix:
+            disp = prefix[:prefix.rindex("-")].strip("-")
+            if disp:
+                return disp
+    return (client_id or "")[:8] or "-"
 
 
 def group_clients(proxies):
@@ -285,14 +426,25 @@ def group_clients(proxies):
             "client_ip": proxy["client_ip"],
             "client_version": proxy["client_version"],
             "client_hostname": proxy["client_hostname"],
+            "client_user": proxy.get("client_user") or "",
+            "client_online": False,
+            "client_since": proxy.get("client_since") or "",
+            "client_first_seen": proxy.get("client_first_seen") or "",
             "proxies": [],
         })
-        for field in ("client_ip", "client_version", "client_hostname"):
-            if not group[field] and proxy[field]:
+        for field in ("client_ip", "client_version", "client_hostname",
+                      "client_user", "client_since", "client_first_seen"):
+            if not group[field] and proxy.get(field):
                 group[field] = proxy[field]
+        online = proxy.get("client_online")
+        if online is None:
+            online = proxy.get("status") == "online"
+        group["client_online"] = group["client_online"] or bool(online)
         group["proxies"].append(proxy)
     for group in groups.values():
         group["proxies"].sort(key=lambda p: (p["remote_port"] is None, p["remote_port"] or 0))
+        group["display_name"] = client_display_name(
+            [p["name"] for p in group["proxies"]], group["client_id"])
     return sorted(groups.values(), key=lambda g: g["client_id"])
 
 
@@ -527,6 +679,7 @@ class Systemd:
 
 CSS = """
 * { box-sizing: border-box; }
+html, body { overflow-x:hidden; overflow-x:clip; }
 body { margin:0; font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   background:#F5F6F8; color:#344054; font-size:14px; }
 a { color:#2563EB; text-decoration:none; }
@@ -536,15 +689,21 @@ a { color:#2563EB; text-decoration:none; }
 .topbar nav a { margin-right:14px; color:#344054; }
 .topbar .spacer { flex:1; }
 .wrap { max-width:1080px; margin:20px auto; padding:0 16px; }
-.card { background:#fff; border:1px solid #EAECF0; border-radius:12px; padding:16px; margin-bottom:12px; }
+.card { background:#fff; border:1px solid #EAECF0; border-radius:12px; padding:16px; margin-bottom:12px; overflow:hidden; }
 .card h2 { font-size:16px; margin:0 0 12px; }
 .card h3 { font-size:14px; margin:14px 0 8px; }
-table { width:100%; border-collapse:collapse; font-size:13px; }
-th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #EAECF0; }
-th { color:#667085; font-weight:500; }
+.tbl-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; max-width:100%; }
+table { width:100%; border-collapse:collapse; font-size:12px; }
+table.tbl { min-width:660px; }
+table.tbl.fit { min-width:0; }
+th, td { text-align:left; padding:6px 4px; border-bottom:1px solid #EAECF0; }
+th { color:#667085; font-weight:500; white-space:nowrap; }
+td.nw { white-space:nowrap; }
 .btn { display:inline-block; background:#2563EB; color:#fff; border:none; border-radius:8px;
   padding:7px 14px; font-size:13px; cursor:pointer; }
 .btn.secondary { background:#fff; color:#344054; border:1px solid #EAECF0; }
+.btn.sm { padding:4px 8px; font-size:12px; border-radius:6px; }
+.ops { display:inline-flex; align-items:center; gap:4px; flex-wrap:nowrap; }
 .btn.danger { background:#DC2626; }
 input[type=text], input[type=password] { width:100%; padding:8px 10px; border:1px solid #EAECF0;
   border-radius:8px; font-size:14px; margin:6px 0 12px; }
@@ -555,41 +714,94 @@ input[type=text], input[type=password] { width:100%; padding:8px 10px; border:1p
 pre.log { background:#101828; color:#D0D5DD; padding:12px; border-radius:8px; overflow:auto;
   font-size:12px; max-height:420px; white-space:pre-wrap; }
 code { background:#F2F4F7; border:1px solid #EAECF0; border-radius:6px; padding:1px 6px; font-size:12px; }
-.tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; background:#EEF4FF; color:#2563EB; }
+.tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; background:#EEF4FF; color:#2563EB; white-space:nowrap; }
 .tag.off { background:#FEF3F2; color:#DC2626; }
 iframe.tunnel { width:100%; height:calc(100vh - 130px); border:1px solid #EAECF0; border-radius:12px; background:#fff; }
-.kv { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }
-.kv .item { background:#F9FAFB; border-radius:8px; padding:10px 12px; }
-.kv .item .k { color:#667085; font-size:12px; }
-.kv .item .v { font-size:16px; font-weight:600; margin-top:2px; }
+.layout { display:flex; align-items:flex-start; max-width:1320px; margin:0 auto; }
+.sidebar { flex:0 0 224px; width:224px; padding:16px 4px 16px 16px; position:sticky; top:0;
+  display:flex; flex-direction:column; gap:4px; }
+.sidebar .mi { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:8px; color:#344054; }
+.sidebar .mi:hover { background:#EEF4FF; }
+.sidebar .mi.active { background:#EEF4FF; color:#2563EB; font-weight:600; }
+.sidebar .mi .dot { flex:0 0 8px; width:8px; height:8px; border-radius:50%; background:#98A2B3; }
+.sidebar .mi .dot.on { background:#07845B; }
+.sidebar .mi-body { display:flex; flex-direction:column; min-width:0; }
+.sidebar .mi-name { font-size:14px; }
+.sidebar .mi-sub { color:#667085; font-size:12px; font-weight:400; }
+.main { flex:1; min-width:0; padding:16px; }
+@media (max-width: 760px) {
+  .layout { flex-direction:column; }
+  .sidebar { flex:none; width:100%; flex-direction:row; overflow-x:auto; padding:8px; position:static; }
+  .sidebar .mi { white-space:nowrap; }
+  .main { width:100%; padding:8px; }
+}
+.kv { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }
+.kv .item { background:#F9FAFB; border-radius:8px; padding:6px 8px; }
+.kv .item .k { color:#667085; font-size:11px; }
+.kv .item .v { font-size:15px; font-weight:600; margin-top:1px; line-height:1.25; }
+@media (min-width: 760px) {
+  .kv { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+}
 """
 
 
-def page(title, body, user=None):
-    nav = ""
+def page(title, body, user=None, menu=None):
+    top = ""
     if user:
-        nav = ("<nav><a href='/'>总览</a><a href='/manage'>frps 管控</a>"
-               "<a href='/config'>配置</a></nav><div class='spacer'></div>"
+        top = ("<div class='spacer'></div>"
                "<span class='muted'>%s</span>"
                "<form method='post' action='/logout' style='display:inline'>"
                "<button class='btn secondary' type='submit'>退出</button></form>"
                % html.escape(user))
+    if user and menu is not None:
+        content = ("<div class='layout'><aside class='sidebar'>%s</aside>"
+                   "<main class='main'>%s</main></div>" % (menu, body))
+    else:
+        content = "<div class='wrap'>%s</div>" % body
     return ("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
             "<title>%s · frps 工作台</title><style>%s</style></head><body>"
             "<div class='topbar'><span class='brand'>frps 工作台</span>%s</div>"
-            "<div class='wrap'>%s</div></body></html>"
-            % (html.escape(title), CSS, nav, body)).encode("utf-8")
+            "%s</body></html>"
+            % (html.escape(title), CSS, top, content)).encode("utf-8")
 
 
 # ---------------------------------------------------------------- HTTP 处理
 
 class Workbench:
+    SNAP_TTL = 5  # 快照缓存秒数（菜单/总览/详情共用，避免重复打 frps API）
+
     def __init__(self, config):
         self.config = config
         self.store = StateStore(config.state_path)
         self.systemd = Systemd(config)
         self.clients = [FrpsClient(inst) for inst in config.instances]
+        self._snap = None
+        self._snap_at = 0.0
+
+    def snapshot(self):
+        """每个实例一份 {client, info, err, proxies, groups}，带短缓存。"""
+        now = time.time()
+        if self._snap is not None and now - self._snap_at < self.SNAP_TTL:
+            return self._snap
+        snaps = []
+        for client in self.clients:
+            try:
+                info = client.serverinfo()
+                err = None
+            except Exception as exc:
+                info, err = None, str(exc)
+            try:
+                proxies = client.proxies()
+            except Exception:
+                proxies = []
+            snaps.append({
+                "client": client, "info": info, "err": err,
+                "proxies": proxies, "groups": group_clients(proxies),
+            })
+        self._snap = snaps
+        self._snap_at = now
+        return snaps
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -693,6 +905,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._view_page(path)
             return
+        if self.command == "GET" and path.startswith("/client/"):
+            if not self._require_login():
+                return
+            self._client_page(path)
+            return
         self._send(404, page("404", "<div class='card'>页面不存在</div>"))
 
     # --- 登录/改密
@@ -766,34 +983,92 @@ class Handler(BaseHTTPRequestHandler):
         self.wb.store.set_password(new_pw)
         self._redirect("/")
 
+    # --- 菜单与共用渲染
+    def _menu_html(self, active=""):
+        items = ["<a class='mi%s' href='/'>总览</a>"
+                 % (" active" if active == "overview" else "")]
+        for snap in self.wb.snapshot():
+            for group in snap["groups"]:
+                cid = group["client_id"]
+                cls = " active" if active == "client:" + cid else ""
+                dot = "on" if group["client_online"] else "off"
+                items.append(
+                    "<a class='mi%s' href='/client/%s' title='IP %s'>"
+                    "<span class='dot %s'></span>"
+                    "<span class='mi-body'><span class='mi-name'>%s</span>"
+                    "<span class='mi-sub'>%s · %d 条隧道</span></span></a>" % (
+                        cls, quote(cid, safe=""),
+                        html.escape(group["client_ip"] or "-"), dot,
+                        html.escape(group["display_name"]),
+                        html.escape(group["client_ip"] or "-"),
+                        len(group["proxies"])))
+        items.append("<a class='mi%s' href='/manage'>frps 管控</a>"
+                     % (" active" if active == "manage" else ""))
+        items.append("<a class='mi%s' href='/config'>配置</a>"
+                     % (" active" if active == "config" else ""))
+        return "".join(items)
+
+    def _render(self, title, body, sess, active=""):
+        return page(title, body, user=sess["username"],
+                    menu=self._menu_html(active))
+
+    def _proxy_row(self, proxy):
+        status = ("<span class='tag'>在线</span>" if proxy["status"] == "online"
+                  else "<span class='tag off'>%s</span>" % html.escape(proxy["status"] or "离线"))
+        open_btn = ""
+        if proxy["remote_port"] and is_ssh_proxy(proxy):
+            cmd = ssh_command(proxy["remote_port"], self.wb.config.public_host)
+            open_btn = ("<span class='ops'><span class='tag'>SSH</span> <code>%s</code> "
+                        "<button class='btn sm secondary' type='button' "
+                        "onclick=\"navigator.clipboard.writeText('%s')\">复制</button></span> "
+                        "<span class='muted'>把 user 换成实际账号</span>"
+                        % (html.escape(cmd), cmd))
+        elif proxy["remote_port"]:
+            open_btn = ("<span class='ops'>"
+                        "<a class='btn sm secondary' href='/view/%d'>在工作台打开</a>"
+                        "<a class='btn sm secondary' target='_blank' href='/tunnel/%d/'>新标签打开</a>"
+                        "</span>"
+                        % (proxy["remote_port"], proxy["remote_port"]))
+        return ("<tr><td class='nw'>%s</td><td class='nw'>%s</td><td class='nw'>%s</td>"
+                "<td class='nw'>%s / %s</td><td class='nw'>%d</td>"
+                "<td class='nw'>%s</td><td class='nw'>%s</td><td>%s</td></tr>" % (
+                    html.escape(proxy["name"]), html.escape(proxy["type"]),
+                    proxy["remote_port"] if proxy["remote_port"] else "-",
+                    fmt_bytes(proxy["today_in"]), fmt_bytes(proxy["today_out"]),
+                    proxy["cur_conns"], status,
+                    html.escape(proxy["last_start"] or "-"), open_btn))
+
+    def _proxy_table(self, proxies, heading="隧道"):
+        rows = [self._proxy_row(p) for p in sorted(
+            proxies, key=lambda p: (p["remote_port"] is None, p["remote_port"] or 0))]
+        return ("<h3>%s</h3><div class='tbl-wrap'><table class='tbl'><tr><th>名称</th><th>类型</th><th>远程端口</th>"
+                "<th>今日流量 入/出</th><th>连接</th><th>状态</th><th>上次启动</th><th></th></tr>"
+                % html.escape(heading)
+                + "".join(rows) + "</table></div>")
+
     # --- 总览
     def _overview(self):
         sess = self._require_login()
         if not sess:
             return
         cards = []
-        for client in self.wb.clients:
-            inst = client.instance
-            try:
-                info = client.serverinfo()
-                err = None
-            except Exception as exc:
-                info, err = None, str(exc)
-            try:
-                proxies = client.proxies()
-            except Exception:
-                proxies = []
+        for snap in self.wb.snapshot():
+            inst = snap["client"].instance
+            info, err = snap["info"], snap["err"]
+            proxies, groups = snap["proxies"], snap["groups"]
             if err:
                 cards.append("<div class='card'><h2>%s</h2>"
                              "<p class='err'>frps API 连接失败：%s</p></div>"
                              % (html.escape(inst.name), html.escape(err)))
                 continue
-            groups = group_clients(proxies)
-            kv = ("<div class='kv'>"
+            ptc = info.get("proxyTypeCount") or {}
+            ptc_text = " · ".join("%s×%s" % (k, ptc[k]) for k in sorted(ptc)) or "-"
+            kv = ("<div class='kv stats'>"
                   "<div class='item'><div class='k'>frps 版本</div><div class='v'>%s</div></div>"
                   "<div class='item'><div class='k'>控制端口</div><div class='v'>%s</div></div>"
                   "<div class='item'><div class='k'>在线客户端</div><div class='v'>%s</div></div>"
                   "<div class='item'><div class='k'>隧道总数</div><div class='v'>%d</div></div>"
+                  "<div class='item'><div class='k'>隧道类型</div><div class='v'>%s</div></div>"
                   "<div class='item'><div class='k'>当前连接</div><div class='v'>%s</div></div>"
                   "<div class='item'><div class='k'>累计流量 入/出</div><div class='v'>%s / %s</div></div>"
                   "</div>" % (
@@ -801,52 +1076,78 @@ class Handler(BaseHTTPRequestHandler):
                       html.escape(str(info.get("bindPort", "-"))),
                       html.escape(str(info.get("clientCounts", len(groups)))),
                       len(proxies),
+                      html.escape(ptc_text),
                       html.escape(str(info.get("curConns", 0))),
                       fmt_bytes(info.get("totalTrafficIn")),
                       fmt_bytes(info.get("totalTrafficOut"))))
-            rows = []
-            for proxy in sorted(proxies, key=lambda p: (p["remote_port"] is None,
-                                                        p["remote_port"] or 0)):
-                status = ("<span class='tag'>在线</span>" if proxy["status"] == "online"
-                          else "<span class='tag off'>%s</span>" % html.escape(proxy["status"] or "离线"))
-                open_btn = ""
-                if proxy["remote_port"] and is_ssh_proxy(proxy):
-                    cmd = ssh_command(proxy["remote_port"], self.wb.config.public_host)
-                    open_btn = ("<span class='tag'>SSH</span> <code>%s</code> "
-                                "<button class='btn secondary' type='button' "
-                                "onclick=\"navigator.clipboard.writeText('%s')\">复制</button> "
-                                "<span class='muted'>把 user 换成实际账号</span>"
-                                % (html.escape(cmd), cmd))
-                elif proxy["remote_port"]:
-                    open_btn = ("<a class='btn secondary' href='/view/%d'>在工作台打开</a> "
-                                "<a class='btn secondary' target='_blank' href='/tunnel/%d/'>新标签打开</a>"
-                                % (proxy["remote_port"], proxy["remote_port"]))
-                rows.append(
-                    "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s / %s</td><td>%d</td>"
-                    "<td>%s</td><td>%s</td><td>%s</td></tr>" % (
-                        html.escape(proxy["name"]), html.escape(proxy["type"]),
-                        proxy["remote_port"] if proxy["remote_port"] else "-",
-                        fmt_bytes(proxy["today_in"]), fmt_bytes(proxy["today_out"]),
-                        proxy["cur_conns"], status,
-                        html.escape(proxy["last_start"] or "-"), open_btn))
-            table = ("<h3>隧道</h3><table><tr><th>名称</th><th>类型</th><th>远程端口</th>"
-                     "<th>今日流量 入/出</th><th>连接</th><th>状态</th><th>上次启动</th><th></th></tr>"
-                     + "".join(rows) + "</table>")
             client_rows = []
             for group in groups:
                 client_rows.append(
-                    "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d 条</td></tr>" % (
+                    "<tr><td class='nw'><a href='/client/%s'>%s</a></td><td class='nw'>%s</td>"
+                    "<td class='nw'>%s</td><td>%s</td><td class='nw'>%s</td>"
+                    "<td class='nw'>%d 条</td></tr>" % (
+                        quote(group["client_id"], safe=""),
                         html.escape(group["client_id"][:12] or "-"),
                         html.escape(group["client_ip"] or "-"),
                         html.escape(group["client_version"] or "-"),
                         html.escape(group["client_hostname"] or "-"),
+                        html.escape(group["client_since"] or "-"),
                         len(group["proxies"])))
-            ctable = ("<h3>客户端（按 clientID 分组）</h3><table><tr><th>clientID</th>"
-                      "<th>IP</th><th>frpc 版本</th><th>主机名</th><th>隧道</th></tr>"
-                      + "".join(client_rows) + "</table>")
+            ctable = ("<h3>客户端（按 clientID 分组）</h3><div class='tbl-wrap'>"
+                      "<table class='tbl'><tr><th>clientID</th>"
+                      "<th>IP</th><th>frpc 版本</th><th>主机名</th><th>上线时间</th><th>隧道</th></tr>"
+                      + "".join(client_rows) + "</table></div>")
             cards.append("<div class='card'><h2>%s</h2>%s%s%s</div>"
-                         % (html.escape(inst.name), kv, ctable, table))
-        self._send(200, page("总览", "".join(cards), user=sess["username"]))
+                         % (html.escape(inst.name), kv, ctable,
+                            self._proxy_table(proxies)))
+        self._send(200, self._render("总览", "".join(cards), sess, active="overview"))
+
+    # --- 客户端详情
+    def _client_page(self, path):
+        sess = self._session()[1]
+        client_id = unquote(path[len("/client/"):])
+        target = None
+        for snap in self.wb.snapshot():
+            for group in snap["groups"]:
+                if group["client_id"] == client_id:
+                    target = group
+                    break
+            if target is not None:
+                break
+        if target is None:
+            self._send(404, self._render(
+                "客户端不存在",
+                "<div class='card'>找不到这个客户端（可能已离线）。</div>", sess))
+            return
+        today_in = sum(p["today_in"] for p in target["proxies"])
+        today_out = sum(p["today_out"] for p in target["proxies"])
+        status_tag = ("<span class='tag'>在线</span>" if target["client_online"]
+                      else "<span class='tag off'>离线</span>")
+        kv = ("<div class='kv stats'>"
+              "<div class='item'><div class='k'>IP</div><div class='v'>%s</div></div>"
+              "<div class='item'><div class='k'>frpc 版本</div><div class='v'>%s</div></div>"
+              "<div class='item'><div class='k'>主机名</div><div class='v'>%s</div></div>"
+              "<div class='item'><div class='k'>上线时间</div><div class='v'>%s</div></div>"
+              "<div class='item'><div class='k'>在线状态</div><div class='v'>%s</div></div>"
+              "<div class='item'><div class='k'>隧道数</div><div class='v'>%d</div></div>"
+              "<div class='item'><div class='k'>今日流量 入</div><div class='v'>%s</div></div>"
+              "<div class='item'><div class='k'>今日流量 出</div><div class='v'>%s</div></div>"
+              "</div>" % (
+                  html.escape(target["client_ip"] or "-"),
+                  html.escape(target["client_version"] or "-"),
+                  html.escape(target["client_hostname"] or "—"),
+                  html.escape(target["client_since"] or "-"),
+                  status_tag,
+                  len(target["proxies"]),
+                  fmt_bytes(today_in),
+                  fmt_bytes(today_out)))
+        body = ("<div class='card'><h2>客户端 %s</h2>"
+                "<p class='muted'>clientID %s</p>%s%s</div>" % (
+                    html.escape(target["display_name"]),
+                    html.escape(target["client_id"] or "-"), kv,
+                    self._proxy_table(target["proxies"])))
+        self._send(200, self._render("客户端 " + target["display_name"], body,
+                                     sess, active="client:" + client_id))
 
     # --- 内嵌视图
     def _view_page(self, path):
@@ -859,7 +1160,7 @@ class Handler(BaseHTTPRequestHandler):
                 "<a class='btn' style='float:right' target='_blank' href='/tunnel/%d/'>全屏（新标签）</a></h2>"
                 "<iframe class='tunnel' src='/tunnel/%d/'></iframe></div>" % (port, port, port))
         sess = self._session()[1]
-        self._send(200, page("隧道 %d" % port, body, user=sess["username"] if sess else None))
+        self._send(200, self._render("隧道 %d" % port, body, sess))
 
     # --- 管控
     def _manage_page(self):
@@ -878,7 +1179,7 @@ class Handler(BaseHTTPRequestHandler):
                 "<pre class='log'>%s</pre></div>"
                 % (html.escape(self.wb.config.frps_unit), html.escape(status),
                    html.escape(logs)))
-        self._send(200, page("frps 管控", body, user=sess["username"]))
+        self._send(200, self._render("frps 管控", body, sess, active="manage"))
 
     def _manage_restart(self):
         sess = self._require_login()
@@ -896,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
                 "<a class='btn' href='/manage'>返回</a></div>"
                 % (cls, "重启命令已执行" if ok else "重启失败",
                    html.escape(out or "")))
-        self._send(200, page("frps 管控", body, user=sess["username"]))
+        self._send(200, self._render("frps 管控", body, sess, active="manage"))
 
     # --- 配置页
     def _config_page(self):
@@ -921,9 +1222,9 @@ class Handler(BaseHTTPRequestHandler):
                 ("webServer 用户", info["webserver_user"] or "-"),
                 ("webServer 密码", "已设置（不显示）" if info["webserver_password_set"] else "未设置"),
             ]
-            inner = "<table>" + "".join(
+            inner = "<div class='tbl-wrap'><table class='tbl fit'>" + "".join(
                 "<tr><th style='width:220px'>%s</th><td>%s</td></tr>"
-                % (html.escape(k), html.escape(v)) for k, v in rows) + "</table>"
+                % (html.escape(k), html.escape(v)) for k, v in rows) + "</table></div>"
         api_rows = "".join(
             "<tr><td>%s</td><td>%s</td><td>%s</td></tr>" % (
                 html.escape(inst.name), html.escape(inst.api_base),
@@ -931,10 +1232,11 @@ class Handler(BaseHTTPRequestHandler):
             for inst in self.wb.config.instances)
         body = ("<div class='card'><h2>当前回填参数（只读）</h2>%s"
                 "<p class='muted'>凭据只存放在服务器环境文件中，页面永不显示明文。</p></div>"
-                "<div class='card'><h2>frps 实例</h2><table><tr><th>名称</th>"
-                "<th>API 地址</th><th>API 凭据</th></tr>%s</table></div>"
+                "<div class='card'><h2>frps 实例</h2><div class='tbl-wrap'>"
+                "<table class='tbl fit'><tr><th>名称</th>"
+                "<th>API 地址</th><th>API 凭据</th></tr>%s</table></div></div>"
                 % (inner, api_rows))
-        self._send(200, page("配置", body, user=sess["username"]))
+        self._send(200, self._render("配置", body, sess, active="config"))
 
     # --- 反代网关
     def _handle_tunnel(self, parsed):

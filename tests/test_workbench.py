@@ -21,6 +21,13 @@ spec.loader.exec_module(wb)
 # ---------------------------------------------------------------- 纯函数
 
 class PureFunctionTests(unittest.TestCase):
+    def test_css_overflow_guards(self):
+        # 参考 VPNGate 控制台：页面级 overflow-x:clip 兜底，横滚只发生在表格 wrap 内
+        self.assertIn("overflow-x:clip", wb.CSS)
+        self.assertIn(".tbl-wrap", wb.CSS)
+        self.assertIn("overflow-x:auto", wb.CSS)
+        self.assertIn("min-width:660px", wb.CSS)
+
     def test_strip_prefix(self):
         self.assertEqual(wb.strip_tunnel_prefix("/tunnel/6302/cgi-bin/luci", 6302),
                          "/cgi-bin/luci")
@@ -123,6 +130,102 @@ class PureFunctionTests(unittest.TestCase):
         self.assertNotIn("fake-token-123", json.dumps(info))
         self.assertNotIn("fake-pw", json.dumps(info))
 
+    def test_v2_info_mapping(self):
+        info = wb.build_v2_info({
+            "version": "0.72.0",
+            "config": {"bindPort": 5443, "vhostHTTPPort": 8888,
+                       "vhostHTTPSPort": 7443, "maxPoolCount": 5},
+            "status": {"totalTrafficIn": 10, "totalTrafficOut": 20,
+                       "curConns": 3, "clientCounts": 2,
+                       "proxyTypeCount": {"tcp": 19}}})
+        self.assertEqual(info["version"], "0.72.0")
+        self.assertEqual(info["bindPort"], 5443)
+        self.assertEqual(info["clientCounts"], 2)
+        self.assertEqual(info["curConns"], 3)
+        self.assertEqual(info["totalTrafficIn"], 10)
+        self.assertEqual(info["proxyTypeCount"], {"tcp": 19})
+
+    def test_v2_proxy_links_client(self):
+        client = wb.normalize_v2_client({
+            "clientID": "cid-a", "user": "demo", "version": "0.72.0",
+            "hostname": "host-a", "clientIP": "203.0.113.10",
+            "firstConnectedAt": FAKE_FIRST_TS, "lastConnectedAt": FAKE_LAST_TS,
+            "online": True})
+        self.assertEqual(client["client_since"], wb.fmt_unix_time(FAKE_LAST_TS))
+        proxy = wb.normalize_v2_proxy({
+            "name": "demo-web", "clientID": "cid-a",
+            "spec": {"type": "tcp", "tcp": {"remotePort": 18080}},
+            "status": {"phase": "running", "todayTrafficIn": 100,
+                       "todayTrafficOut": 200, "curConns": 1,
+                       "lastStartAt": FAKE_LAST_TS, "lastCloseAt": 0}},
+            {"cid-a": client})
+        self.assertEqual(proxy["remote_port"], 18080)
+        self.assertEqual(proxy["client_ip"], "203.0.113.10")
+        self.assertEqual(proxy["client_version"], "0.72.0")
+        self.assertEqual(proxy["client_hostname"], "host-a")
+        self.assertEqual(proxy["status"], "online")
+        self.assertEqual(proxy["last_start"], wb.fmt_unix_time(FAKE_LAST_TS))
+        groups = wb.group_clients([proxy])
+        self.assertEqual(groups[0]["client_ip"], "203.0.113.10")
+        self.assertTrue(groups[0]["client_online"])
+        self.assertEqual(groups[0]["client_since"], wb.fmt_unix_time(FAKE_LAST_TS))
+
+    def test_v2_udp_proxy_remote_port(self):
+        proxy = wb.normalize_v2_proxy({
+            "name": "demo-dns", "clientID": "cid-a",
+            "spec": {"type": "udp", "udp": {"remotePort": 15353}},
+            "status": {"phase": "running"}}, {})
+        self.assertEqual(proxy["type"], "udp")
+        self.assertEqual(proxy["remote_port"], 15353)
+        self.assertEqual(proxy["client_ip"], "")
+
+    def test_display_name(self):
+        self.assertEqual(
+            wb.client_display_name(["LP-AC2100", "LP-OpenWRT"], "abcdef123456"), "LP")
+        self.assertEqual(
+            wb.client_display_name(["SH-AC2100", "SH-AC2100-SSH"], "abcdef123456"), "SH")
+        self.assertEqual(
+            wb.client_display_name(["foo", "bar"], "1234567890abcdef"), "12345678")
+        self.assertEqual(wb.client_display_name([], "1234567890abcdef"), "12345678")
+
+
+class V2ClientTests(unittest.TestCase):
+    """FrpsClient：v2 可用时走 v2 关联客户端信息；v2 整体失败回退 v1。"""
+
+    def _start_api(self, serve_v2):
+        backend = ThreadingHTTPServer(("127.0.0.1", 0), FakeBackendHandler)
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
+        self.addCleanup(backend.shutdown)
+        api = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_fake_api_handler(backend.server_address[1], serve_v2=serve_v2))
+        threading.Thread(target=api.serve_forever, daemon=True).start()
+        self.addCleanup(api.shutdown)
+        inst = wb.Instance("fake", "http://127.0.0.1:%d" % api.server_address[1],
+                           "demo-user", "demo-pass")
+        return wb.FrpsClient(inst), backend.server_address[1]
+
+    def test_v2_preferred(self):
+        client, backend_port = self._start_api(serve_v2=True)
+        info = client.serverinfo()
+        self.assertEqual(info["version"], "0.72.0")
+        self.assertEqual(info["proxyTypeCount"], {"tcp": 3})
+        proxies = {p["name"]: p for p in client.proxies()}
+        self.assertEqual(proxies["demo-web"]["remote_port"], backend_port)
+        self.assertEqual(proxies["demo-web"]["client_ip"], "203.0.113.10")
+        self.assertEqual(proxies["demo-web"]["client_version"], "0.72.0")
+        self.assertEqual(proxies["demo-web"]["client_hostname"], "demo-host")
+        self.assertEqual(proxies["other-web"]["client_hostname"], "")
+
+    def test_v2_failure_falls_back_to_v1(self):
+        client, _ = self._start_api(serve_v2=False)
+        info = client.serverinfo()
+        self.assertEqual(info["version"], "0.72.0")
+        proxies = {p["name"]: p for p in client.proxies()}
+        self.assertIn("demo-web", proxies)
+        # v1 假数据没有 clientInfo，正是原缺失场景：回退不报错、字段为空
+        self.assertEqual(proxies["demo-web"]["client_ip"], "")
+
 
 # ---------------------------------------------------------------- 假服务
 
@@ -209,7 +312,11 @@ class FakeSshServer:
             pass
 
 
-def make_fake_api_handler(backend_port, ssh_port=None):
+FAKE_FIRST_TS = 1765000000
+FAKE_LAST_TS = 1765000600
+
+
+def make_fake_api_handler(backend_port, ssh_port=None, serve_v2=True):
     class FakeApiHandler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -222,7 +329,53 @@ def make_fake_api_handler(backend_port, ssh_port=None):
             self.end_headers()
             self.wfile.write(body)
 
+        def _v2_item(self, name, client_id, port, today_in=0, today_out=0):
+            return {
+                "name": name, "user": "demo", "clientID": client_id,
+                "spec": {"type": "tcp", "tcp": {
+                    "remotePort": port,
+                    "transport": {"useEncryption": True, "useCompression": True}}},
+                "status": {"phase": "running", "todayTrafficIn": today_in,
+                           "todayTrafficOut": today_out, "curConns": 1,
+                           "lastStartAt": FAKE_LAST_TS, "lastCloseAt": 0},
+            }
+
+        def _v2(self):
+            if self.path == "/api/v2/system/info":
+                self._json({"data": {
+                    "version": "0.72.0",
+                    "config": {"bindPort": 5443, "vhostHTTPPort": 8888,
+                               "vhostHTTPSPort": 7443, "maxPoolCount": 5},
+                    "status": {"totalTrafficIn": 2048, "totalTrafficOut": 4096,
+                               "curConns": 1, "clientCounts": 2,
+                               "proxyTypeCount": {"tcp": 3}}}})
+                return True
+            if self.path == "/api/v2/clients":
+                self._json({"data": {"total": 2, "items": [
+                    {"key": "k1", "user": "demo", "clientID": "cid-demo",
+                     "runID": "run-demo", "version": "0.72.0",
+                     "hostname": "demo-host", "clientIP": "203.0.113.10",
+                     "firstConnectedAt": FAKE_FIRST_TS,
+                     "lastConnectedAt": FAKE_LAST_TS, "online": True},
+                    {"key": "k2", "user": "other", "clientID": "cid-other",
+                     "runID": "run-other", "version": "0.60.0",
+                     "hostname": "", "clientIP": "203.0.113.20",
+                     "firstConnectedAt": FAKE_FIRST_TS,
+                     "lastConnectedAt": FAKE_LAST_TS, "online": True},
+                ]}})
+                return True
+            if self.path.startswith("/api/v2/proxies"):
+                items = [self._v2_item("demo-web", "cid-demo", backend_port, 100, 200)]
+                if ssh_port:
+                    items.append(self._v2_item("demo-ssh", "cid-demo", ssh_port))
+                items.append(self._v2_item("other-web", "cid-other", backend_port, 5, 6))
+                self._json({"data": {"total": len(items), "items": items}})
+                return True
+            return False
+
         def do_GET(self):
+            if serve_v2 and self._v2():
+                return
             if self.path == "/api/serverinfo":
                 self._json({"version": "0.72.0", "bindPort": 5443,
                             "vhostHTTPPort": 8888, "vhostHTTPSPort": 7443,
@@ -353,6 +506,50 @@ class EndToEndTests(unittest.TestCase):
         self.assertNotIn("/view/%d" % self.ssh_port, text)
         self.assertNotIn("/tunnel/%d/" % self.ssh_port, text)
 
+        # v2 数据：总览能看到客户端 IP / 版本（原来缺失的字段）
+        self.assertIn("203.0.113.10", text)
+        self.assertIn("demo-host", text)
+
+        # 统计区用紧凑网格容器（不再是一项一整行大卡）
+        self.assertIn("kv stats", text)
+
+        # 表格防溢出：数据表包在 tbl-wrap 里横滚，页面本身不横滚；
+        # 操作按钮是并排小按钮（ops + btn sm），不上下堆叠
+        self.assertIn("class='tbl-wrap'", text)
+        self.assertIn("<table class='tbl'>", text)
+        self.assertIn("class='ops'", text)
+        self.assertIn("btn sm secondary", text)
+
+        # 左侧菜单里有客户端项（显示名取隧道名公共前缀 demo）
+        self.assertIn("/client/cid-demo", text)
+        self.assertIn("/client/cid-other", text)
+
+        # 客户端详情页：只列自己的隧道，信息卡字段齐全
+        status, _, body = self.req("GET", "/client/cid-demo", cookie=cookie)
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertIn("demo-web", text)
+        self.assertIn("demo-ssh", text)
+        self.assertIn("203.0.113.10", text)
+        self.assertIn("demo-host", text)
+        self.assertNotIn("other-web", text)
+        # 详情页隧道表同样包在 tbl-wrap 里
+        self.assertIn("class='tbl-wrap'", text)
+        self.assertIn("<table class='tbl'>", text)
+
+        # 另一个客户端：不串隧道；主机名为空显示 —
+        status, _, body = self.req("GET", "/client/cid-other", cookie=cookie)
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertIn("other-web", text)
+        self.assertIn("203.0.113.20", text)
+        self.assertIn("—", text)
+        self.assertNotIn("demo-web", text)
+
+        # 不存在的客户端 -> 404
+        status, _, _ = self.req("GET", "/client/cid-nope", cookie=cookie)
+        self.assertEqual(status, 404)
+
         # 内嵌视图页
         status, _, body = self.req("GET", "/view/%d" % self.backend_port, cookie=cookie)
         self.assertEqual(status, 200)
@@ -393,6 +590,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotIn("fake-token-xyz", body.decode())
         self.assertIn("5443", body.decode())
+        # 配置页的表也包在 tbl-wrap 里（fit 变体不设最小宽）
+        self.assertIn("class='tbl-wrap'", body.decode())
+        self.assertIn("<table class='tbl fit'>", body.decode())
 
         # 管控页（mock systemd）
         status, _, body = self.req("GET", "/manage", cookie=cookie)

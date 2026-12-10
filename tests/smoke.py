@@ -88,11 +88,25 @@ def main():
 
     status, _, body = req("GET", "/", cookie=cookie)
     check("overview has demo tunnel", status == 200 and b"demo-web" in body)
+    check("overview has v2 client info",
+          b"203.0.113.10" in body and b"demo-host" in body)
+    check("menu lists clients",
+          b"/client/cid-demo" in body and b"/client/cid-other" in body)
     check("overview marks ssh tunnel",
           b"demo-ssh" in body
           and ("ssh -p %d user@frps.tao314.top" % ssh_port).encode() in body
           and ("/view/%d" % ssh_port).encode() not in body)
+    check("overview tables wrapped (no page overflow)",
+          b"class='tbl-wrap'" in body and b"<table class='tbl'>" in body
+          and b"overflow-x:clip" in body and b"class='ops'" in body)
 
+    status, _, body = req("GET", "/client/cid-demo", cookie=cookie)
+    check("client detail page",
+          status == 200 and b"demo-web" in body and b"demo-host" in body
+          and b"other-web" not in body)
+    status, _, body = req("GET", "/client/cid-other", cookie=cookie)
+    check("client detail empty hostname shows dash",
+          status == 200 and b"other-web" in body and "—".encode() in body)
     status, headers, body = req("GET", "/tunnel/%d/" % backend_port, cookie=cookie)
     check("gateway serves backend", status == 200 and b"fake backend home" in body)
     check("gateway strips X-Frame-Options", "x-frame-options" not in headers)
