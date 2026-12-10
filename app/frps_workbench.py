@@ -725,14 +725,14 @@ iframe.tunnel { width:100%; height:calc(100vh - 130px); border:1px solid #EAECF0
 .sidebar .mi.active { background:#EEF4FF; color:#2563EB; font-weight:600; }
 .sidebar .mi .dot { flex:0 0 8px; width:8px; height:8px; border-radius:50%; background:#98A2B3; }
 .sidebar .mi .dot.on { background:#07845B; }
-.sidebar .mi-body { display:flex; flex-direction:column; min-width:0; }
-.sidebar .mi-name { font-size:14px; }
-.sidebar .mi-sub { color:#667085; font-size:12px; font-weight:400; }
+.sidebar .mi-name { font-size:14px; white-space:nowrap; }
+.sidebar .mi-count { margin-left:auto; font-size:11px; color:#667085; background:#F2F4F7;
+  border-radius:999px; padding:0 6px; line-height:1.7; font-weight:400; }
 .main { flex:1; min-width:0; padding:16px; }
 @media (max-width: 760px) {
   .layout { flex-direction:column; }
   .sidebar { flex:none; width:100%; flex-direction:row; overflow-x:auto; padding:8px; position:static; }
-  .sidebar .mi { white-space:nowrap; }
+  .sidebar .mi { white-space:nowrap; flex:0 0 auto; }
   .main { width:100%; padding:8px; }
 }
 .kv { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }
@@ -993,14 +993,12 @@ class Handler(BaseHTTPRequestHandler):
                 cls = " active" if active == "client:" + cid else ""
                 dot = "on" if group["client_online"] else "off"
                 items.append(
-                    "<a class='mi%s' href='/client/%s' title='IP %s'>"
+                    "<a class='mi%s' href='/client/%s'>"
                     "<span class='dot %s'></span>"
-                    "<span class='mi-body'><span class='mi-name'>%s</span>"
-                    "<span class='mi-sub'>%s · %d 条隧道</span></span></a>" % (
-                        cls, quote(cid, safe=""),
-                        html.escape(group["client_ip"] or "-"), dot,
+                    "<span class='mi-name'>%s</span>"
+                    "<span class='mi-count'>%d</span></a>" % (
+                        cls, quote(cid, safe=""), dot,
                         html.escape(group["display_name"]),
-                        html.escape(group["client_ip"] or "-"),
                         len(group["proxies"])))
         items.append("<a class='mi%s' href='/manage'>frps 管控</a>"
                      % (" active" if active == "manage" else ""))
@@ -1080,26 +1078,10 @@ class Handler(BaseHTTPRequestHandler):
                       html.escape(str(info.get("curConns", 0))),
                       fmt_bytes(info.get("totalTrafficIn")),
                       fmt_bytes(info.get("totalTrafficOut"))))
-            client_rows = []
-            for group in groups:
-                client_rows.append(
-                    "<tr><td class='nw'><a href='/client/%s'>%s</a></td><td class='nw'>%s</td>"
-                    "<td class='nw'>%s</td><td>%s</td><td class='nw'>%s</td>"
-                    "<td class='nw'>%d 条</td></tr>" % (
-                        quote(group["client_id"], safe=""),
-                        html.escape(group["client_id"][:12] or "-"),
-                        html.escape(group["client_ip"] or "-"),
-                        html.escape(group["client_version"] or "-"),
-                        html.escape(group["client_hostname"] or "-"),
-                        html.escape(group["client_since"] or "-"),
-                        len(group["proxies"])))
-            ctable = ("<h3>客户端（按 clientID 分组）</h3><div class='tbl-wrap'>"
-                      "<table class='tbl'><tr><th>clientID</th>"
-                      "<th>IP</th><th>frpc 版本</th><th>主机名</th><th>上线时间</th><th>隧道</th></tr>"
-                      + "".join(client_rows) + "</table></div>")
-            cards.append("<div class='card'><h2>%s</h2>%s%s%s</div>"
-                         % (html.escape(inst.name), kv, ctable,
-                            self._proxy_table(proxies)))
+            # 总览只留统计卡：客户端已做成菜单、隧道在各客户端详情页看，
+            # 这里不再重复渲染客户端表/隧道表（同一信息只出现一次）。
+            cards.append("<div class='card'><h2>%s</h2>%s</div>"
+                         % (html.escape(inst.name), kv))
         self._send(200, self._render("总览", "".join(cards), sess, active="overview"))
 
     # --- 客户端详情

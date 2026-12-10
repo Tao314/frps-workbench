@@ -492,37 +492,35 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(status, 302)
         self.assertEqual(headers["location"], "/")
 
-        # 总览有假数据
+        # 总览只留「本机 frps」统计卡：客户端表和全部隧道表已删除
+        # （客户端在菜单里、隧道在各客户端详情页看，同一信息只出现一次）
         status, _, body = self.req("GET", "/", cookie=cookie)
         self.assertEqual(status, 200)
         text = body.decode()
-        self.assertIn("demo-web", text)
-        self.assertIn("0.72.0", text)
-        self.assertIn(str(self.backend_port), text)
-
-        # SSH 类隧道：徽标 + 可复制命令，不给「打开」按钮
-        self.assertIn("demo-ssh", text)
-        self.assertIn("ssh -p %d user@frps.tao314.top" % self.ssh_port, text)
-        self.assertNotIn("/view/%d" % self.ssh_port, text)
-        self.assertNotIn("/tunnel/%d/" % self.ssh_port, text)
-
-        # v2 数据：总览能看到客户端 IP / 版本（原来缺失的字段）
-        self.assertIn("203.0.113.10", text)
-        self.assertIn("demo-host", text)
-
-        # 统计区用紧凑网格容器（不再是一项一整行大卡）
-        self.assertIn("kv stats", text)
-
-        # 表格防溢出：数据表包在 tbl-wrap 里横滚，页面本身不横滚；
-        # 操作按钮是并排小按钮（ops + btn sm），不上下堆叠
-        self.assertIn("class='tbl-wrap'", text)
-        self.assertIn("<table class='tbl'>", text)
-        self.assertIn("class='ops'", text)
-        self.assertIn("btn sm secondary", text)
+        self.assertIn("kv stats", text)  # 统计区紧凑网格还在
+        self.assertIn("0.72.0", text)    # frps 版本在统计卡里
+        self.assertNotIn("客户端（按 clientID 分组）", text)
+        self.assertNotIn("demo-web", text)
+        self.assertNotIn("demo-ssh", text)
+        self.assertNotIn("other-web", text)
+        self.assertNotIn("203.0.113.10", text)  # 客户端 IP 只在详情页/菜单外
+        self.assertNotIn("class='tbl-wrap'", text)
+        self.assertNotIn("<table class='tbl'>", text)
 
         # 左侧菜单里有客户端项（显示名取隧道名公共前缀 demo）
         self.assertIn("/client/cid-demo", text)
         self.assertIn("/client/cid-other", text)
+
+        # 菜单项已简化为单行 chip：只有状态点+名称+隧道数徽标，不带 IP
+        # （IP 只出现在客户端详情页，菜单片段里不许有）
+        menu = text.split("<aside class='sidebar'>", 1)[1].split("</aside>", 1)[0]
+        self.assertNotIn("203.0.113.10", menu)
+        self.assertNotIn("203.0.113.20", menu)
+        self.assertNotIn("mi-sub", menu)
+        self.assertIn(">demo</span>", menu)
+        self.assertIn(">other</span>", menu)
+        self.assertIn("<span class='mi-count'>2</span>", menu)  # demo 两条隧道
+        self.assertIn("<span class='mi-count'>1</span>", menu)  # other 一条
 
         # 客户端详情页：只列自己的隧道，信息卡字段齐全
         status, _, body = self.req("GET", "/client/cid-demo", cookie=cookie)
@@ -530,12 +528,20 @@ class EndToEndTests(unittest.TestCase):
         text = body.decode()
         self.assertIn("demo-web", text)
         self.assertIn("demo-ssh", text)
+        self.assertIn(str(self.backend_port), text)
         self.assertIn("203.0.113.10", text)
         self.assertIn("demo-host", text)
         self.assertNotIn("other-web", text)
-        # 详情页隧道表同样包在 tbl-wrap 里
+        # 详情页隧道表同样包在 tbl-wrap 里（表格在卡片内横滚、页面不横滚）；
+        # 操作按钮是并排小按钮（ops + btn sm），不上下堆叠
         self.assertIn("class='tbl-wrap'", text)
         self.assertIn("<table class='tbl'>", text)
+        self.assertIn("class='ops'", text)
+        self.assertIn("btn sm secondary", text)
+        # SSH 类隧道：徽标 + 可复制命令，不给「打开」按钮
+        self.assertIn("ssh -p %d user@frps.tao314.top" % self.ssh_port, text)
+        self.assertNotIn("/view/%d" % self.ssh_port, text)
+        self.assertNotIn("/tunnel/%d/" % self.ssh_port, text)
 
         # 另一个客户端：不串隧道；主机名为空显示 —
         status, _, body = self.req("GET", "/client/cid-other", cookie=cookie)
