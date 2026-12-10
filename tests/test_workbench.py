@@ -315,5 +315,79 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(headers["location"], "/")
 
 
+class PageRenderTests(unittest.TestCase):
+    """回归：GET 渲染登录页/改密页（曾因模板字面 % 与 % 格式化冲突而断连）。
+
+    独立服务实例 + 独立状态文件，不依赖 EndToEndTests 的执行顺序与改密副作用。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        env = {
+            "WB_STATE_PATH": os.path.join(cls.tmp.name, "state.json"),
+            "WB_MOCK_SYSTEMD": "1",
+            "WB_FRPS_TOML": os.path.join(cls.tmp.name, "frps.toml"),
+            "FRPS_API_BASE": "http://127.0.0.1:1",
+            "FRPS_API_USER": "demo-user",
+            "FRPS_API_PASSWORD": "demo-pass",
+        }
+        with open(env["WB_FRPS_TOML"], "w", encoding="utf-8") as fh:
+            fh.write('bindPort = 5443\n')
+        # create_server 里 port=0 会被 `port or config.port` 吞掉回落到默认端口，
+        # 且 EndToEndTests 的 server 只 shutdown 不 close、仍占着默认端口，
+        # 故这里先向内核要一个真空闲端口再显式传入，避免 Address already in use。
+        import socket as _socket
+        _sock = _socket.socket()
+        _sock.bind(("127.0.0.1", 0))
+        free_port = _sock.getsockname()[1]
+        _sock.close()
+        cls.server = wb.create_server(wb.Config(env), host="127.0.0.1", port=free_port)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmp.cleanup()
+
+    def req(self, method, path, form=None, cookie=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {}
+        body = None
+        if form is not None:
+            body = "&".join("%s=%s" % (k, v) for k, v in form.items())
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if cookie:
+            headers["Cookie"] = cookie
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        headers_out = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, headers_out, data
+
+    def test_login_page_renders(self):
+        status, _, body = self.req("GET", "/login")
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertIn("登录", text)
+        self.assertIn("frps 工作台 v%s" % wb.APP_VERSION, text)
+        self.assertIn("width:100%", text)
+
+    def test_change_password_page_renders(self):
+        status, headers, _ = self.req("POST", "/login", form={
+            "username": wb.DEFAULT_USER, "password": wb.DEFAULT_PASSWORD})
+        self.assertEqual(status, 302)
+        cookie = headers["set-cookie"].split(";")[0]
+        status, _, body = self.req("GET", "/change-password", cookie=cookie)
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertIn("修改密码", text)
+        self.assertIn("首次登录必须先修改密码", text)
+        self.assertIn("width:100%", text)
+
+
 if __name__ == "__main__":
     unittest.main()

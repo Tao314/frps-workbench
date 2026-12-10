@@ -68,6 +68,12 @@ def main():
         conn.close()
         return resp.status, out, data
 
+    # 先真 GET 一次登录页渲染（原先只 POST /login，走的是 submit 路径，
+    # 没抓到 _login_page 的 % 格式化断连 bug，故补此项）
+    status, _, body = req("GET", "/login")
+    check("login page renders", status == 200 and "登录".encode() in body
+          and b"width:100%" in body)
+
     status, headers, _ = req("POST", "/login", form={
         "username": wb.DEFAULT_USER, "password": wb.DEFAULT_PASSWORD})
     check("login redirects", status == 302 and headers.get("location") == "/change-password")

@@ -640,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
                 "<form method='post' action='/login'>"
                 "<label>账号</label><input type='text' name='username' autocomplete='username'>"
                 "<label>密码</label><input type='password' name='password' autocomplete='current-password'>"
-                "<button class='btn' type='submit' style='width:100%'>登录</button>"
+                "<button class='btn' type='submit' style='width:100%%'>登录</button>"
                 "</form><p class='muted'>frps 工作台 v%s</p></div>" % APP_VERSION)
         self._send(200, page("登录", body))
 
@@ -681,7 +681,7 @@ class Handler(BaseHTTPRequestHandler):
                 "<form method='post' action='/change-password'>"
                 "<label>新密码</label><input type='password' name='new_password'>"
                 "<label>再输一次</label><input type='password' name='confirm'>"
-                "<button class='btn' type='submit' style='width:100%'>保存</button>"
+                "<button class='btn' type='submit' style='width:100%%'>保存</button>"
                 "</form></div>" % forced)
         self._send(200, page("修改密码", body, user=sess["username"]))
 

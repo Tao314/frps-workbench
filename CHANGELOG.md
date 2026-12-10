@@ -6,3 +6,6 @@
   只读配置页、多 frps 实例结构预留
 - 部署件：install.sh + frps.toml 模板（参数照 Docker 版盘点回填，
   webServer 改绑 127.0.0.1:6443）
+- 发布前小修：修登录页/改密页模板字面 `%`（width:100%）与 `%` 格式化冲突
+  导致 GET 渲染断连的 bug；补 GET /login、/change-password 渲染回归测试，
+  smoke 增加登录页 GET 渲染检查
