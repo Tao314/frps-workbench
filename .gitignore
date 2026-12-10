@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+state.json
+*.env
+frps.env
+frps.toml
+!deploy/frps.toml.example
+*.tmp
+.DS_Store

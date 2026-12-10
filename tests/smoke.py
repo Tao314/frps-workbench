@@ -1,0 +1,101 @@
+# -*- coding: utf-8 -*-
+"""本地冒烟：起假 frps API + 假后端 + 工作台，走一遍关键路径并打印结果。
+
+用法：python3 tests/smoke.py（退出码 0 = 全部通过）
+全部假数据，不含任何真实凭据/IP/隧道名。
+"""
+import http.client
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(__file__))
+from test_workbench import FakeBackendHandler, make_fake_api_handler  # noqa: E402
+
+APP_PATH = os.path.join(os.path.dirname(__file__), "..", "app", "frps_workbench.py")
+spec = importlib.util.spec_from_file_location("frps_workbench", APP_PATH)
+wb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wb)
+
+FAILURES = []
+
+
+def check(name, cond, extra=""):
+    print("%s %s %s" % ("PASS" if cond else "FAIL", name, extra))
+    if not cond:
+        FAILURES.append(name)
+
+
+def main():
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), FakeBackendHandler)
+    backend_port = backend.server_address[1]
+    threading.Thread(target=backend.serve_forever, daemon=True).start()
+    api = ThreadingHTTPServer(("127.0.0.1", 0), make_fake_api_handler(backend_port))
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+
+    tmp = tempfile.mkdtemp()
+    toml_path = os.path.join(tmp, "frps.toml")
+    with open(toml_path, "w", encoding="utf-8") as fh:
+        fh.write('bindPort = 5443\nauth.token = "smoke-fake-token"\n')
+    env = {
+        "WB_STATE_PATH": os.path.join(tmp, "state.json"),
+        "WB_MOCK_SYSTEMD": "1",
+        "WB_FRPS_TOML": toml_path,
+        "FRPS_API_BASE": "http://127.0.0.1:%d" % api.server_address[1],
+        "FRPS_API_USER": "smoke-user",
+        "FRPS_API_PASSWORD": "smoke-pass",
+    }
+    server = wb.create_server(wb.Config(env), host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def req(method, path, form=None, cookie=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        headers, body = {}, None
+        if form is not None:
+            body = "&".join("%s=%s" % kv for kv in form.items())
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if cookie:
+            headers["Cookie"] = cookie
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        out = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, out, data
+
+    status, headers, _ = req("POST", "/login", form={
+        "username": wb.DEFAULT_USER, "password": wb.DEFAULT_PASSWORD})
+    check("login redirects", status == 302 and headers.get("location") == "/change-password")
+    cookie = headers["set-cookie"].split(";")[0]
+
+    status, headers, _ = req("POST", "/change-password", form={
+        "new_password": "smoke-pass-1", "confirm": "smoke-pass-1"}, cookie=cookie)
+    check("change password", status == 302 and headers.get("location") == "/")
+
+    status, _, body = req("GET", "/", cookie=cookie)
+    check("overview has demo tunnel", status == 200 and b"demo-web" in body)
+
+    status, headers, body = req("GET", "/tunnel/%d/" % backend_port, cookie=cookie)
+    check("gateway serves backend", status == 200 and b"fake backend home" in body)
+    check("gateway strips X-Frame-Options", "x-frame-options" not in headers)
+    check("gateway rewrites cookie path",
+          ("/tunnel/%d/" % backend_port) in headers.get("set-cookie", ""))
+
+    status, headers, _ = req("GET", "/tunnel/%d/redir" % backend_port, cookie=cookie)
+    check("gateway rewrites redirect",
+          status == 302 and headers.get("location") == "/tunnel/%d/home" % backend_port)
+
+    server.shutdown()
+    api.shutdown()
+    backend.shutdown()
+    print("SMOKE %s (%d failures)" % ("OK" if not FAILURES else "FAILED", len(FAILURES)))
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

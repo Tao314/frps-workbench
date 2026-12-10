@@ -1,0 +1,21 @@
+# frps 配置模板（部署到 cc2 的 /etc/frps-workbench/frps.toml，不进仓库保存真实值）
+# 参数照 cc2 Docker 版 frps 盘点回填；唯一变更：webServer 只绑 127.0.0.1。
+bindAddr = "0.0.0.0"
+bindPort = 5443
+
+vhostHTTPPort = 8888
+vhostHTTPSPort = 7443
+
+auth.method = "token"
+auth.token = "<在此填入原 Docker 版 frps 的 token>"
+
+webServer.addr = "127.0.0.1"
+webServer.port = 6443
+webServer.user = "<frps Dashboard/API 用户>"
+webServer.password = "<frps Dashboard/API 密码>"
+
+# tls（原配置未启用，保持注释）
+#transport.tls.force = true
+#transport.tls.certFile = "/etc/frp/ssl/server.crt"
+#transport.tls.keyFile = "/etc/frp/ssl/server.key"
+#transport.tls.trustedCaFile = "/etc/frp/ssl/ca.crt"
