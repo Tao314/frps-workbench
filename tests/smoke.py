@@ -134,6 +134,23 @@ def main():
     check("gateway rewrites redirect",
           status == 302 and headers.get("location") == "/tunnel/%d/home" % backend_port)
 
+    status, _, body = req("GET", "/tunnel/%d/page" % backend_port, cookie=cookie)
+    check("gateway rewrites html urls (abs path/../ style/script string)",
+          status == 200
+          and ("/tunnel/%d/img/logo.png" % backend_port).encode() in body
+          and ("/tunnel/%d/img/login_title.gif" % backend_port).encode() in body
+          and ("/tunnel/%d/api/token.lua" % backend_port).encode() in body
+          and b'href="css/login.css"' in body)
+    status, _, body = req("GET", "/tunnel/%d/img/logo.png" % backend_port,
+                          cookie=cookie)
+    check("gateway serves rewritten asset bytes",
+          status == 200 and body == FakeBackendHandler.PNG_BYTES)
+    status, _, body = req("POST", "/tunnel/%d/login" % backend_port,
+                          form={"Username": "smoke", "action": "login"},
+                          cookie=cookie)
+    check("gateway form post reaches backend",
+          status == 200 and b"login reached" in body and b"smoke" in body)
+
     status, _, body = req("GET", "/tunnel/%d/" % ssh_port, cookie=cookie)
     check("gateway ssh friendly page",
           status in (200, 502) and b"SSH" in body

@@ -65,6 +65,47 @@ class PureFunctionTests(unittest.TestCase):
             wb.rewrite_set_cookie("sid=abc; HttpOnly", 6302),
             "sid=abc; HttpOnly; Path=/tunnel/6302/")
 
+    def test_resolve_backend_path(self):
+        self.assertEqual(wb.resolve_backend_path("/", "../img/a.png"), "/img/a.png")
+        self.assertEqual(wb.resolve_backend_path("/sub/page.html", "../img/a.png"),
+                         "/img/a.png")
+        self.assertEqual(wb.resolve_backend_path("/sub/page.html", "img/a.png"),
+                         "/sub/img/a.png")
+        self.assertEqual(wb.resolve_backend_path("/sub/", "./a.png"), "/sub/a.png")
+        self.assertEqual(wb.resolve_backend_path("/", "/img/a.png"), "/img/a.png")
+
+    def test_rewrite_html_urls(self):
+        html = (b'<link href="/img/favicon.ico">'
+                b'<link href="css/login.css">'
+                b'<a href="//cdn.example/x">y</a>'
+                b'<a href="https://ext.example/x">z</a>'
+                b'<img src="/img/logo.png">'
+                b'<form action="/login"></form>'
+                b'<style>.a{background:url(../img/bg.gif)}'
+                b'.b{background:url(data:image/png;base64,AA)}'
+                b'.c{background:url(/img/c.png)}</style>'
+                b'<script>var u="/function_module/login/token.lua";'
+                b'var v="/tunnel/6101/img/logo.png";'
+                b'var w="/a";</script>')
+        out = wb.rewrite_html_urls(html, 6101, "/")
+        # 属性绝对路径加前缀；普通相对/协议相对/外站绝对不动
+        self.assertIn(b'href="/tunnel/6101/img/favicon.ico"', out)
+        self.assertIn(b'href="css/login.css"', out)
+        self.assertIn(b'href="//cdn.example/x"', out)
+        self.assertIn(b'href="https://ext.example/x"', out)
+        self.assertIn(b'src="/tunnel/6101/img/logo.png"', out)
+        self.assertIn(b'action="/tunnel/6101/login"', out)
+        # 内联样式 url()：../ 按后端文档路径解析后加前缀；data: 不动
+        self.assertIn(b'url(/tunnel/6101/img/bg.gif)', out)
+        self.assertIn(b'url(/tunnel/6101/img/c.png)', out)
+        self.assertIn(b'url(data:image/png;base64,AA)', out)
+        # 脚本字符串里的绝对路径（登录 token 接口那类）加前缀；
+        # 已带前缀的不重复加；单个短路径 "/a" 不动（避免误伤普通字符串）
+        self.assertIn(b'"/tunnel/6101/function_module/login/token.lua"', out)
+        self.assertIn(b'"/tunnel/6101/img/logo.png"', out)
+        self.assertIn(b'"/a"', out)
+        self.assertNotIn(b'/tunnel/6101/tunnel', out)
+
     def test_filter_csp(self):
         self.assertEqual(
             wb.filter_csp("default-src 'self'; frame-ancestors 'none'"),
@@ -244,6 +285,22 @@ class FakeBackendHandler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    PAGE_HTML = (
+        b"<html><head>"
+        b"<link rel='shortcut icon' href=\"/img/favicon.ico\">"
+        b"<link rel='stylesheet' href=\"css/login.css\">"
+        b"<style>.t{background:url(../img/login_title.gif)}"
+        b".u{background:url(\"/img/abs.png\")}</style>"
+        b"</head><body>"
+        b"<img src=\"/img/logo.png\""
+        b" srcset=\"/img/logo.png 1x, img/logo2.png 2x\">"
+        b"<div style=\"background:url(../img/bg.png)\"></div>"
+        b"<form method=\"post\" action=\"/login\">"
+        b"<input name=\"Username\"></form>"
+        b"<script>var tokenUrl = \"/api/token.lua\";</script>"
+        b"</body></html>")
+    PNG_BYTES = b"\x89PNG\r\n\x1a\nFAKEPNG"
+
     def do_GET(self):
         if self.path == "/":
             self._reply(200, b"<html>fake backend home</html>", [
@@ -252,6 +309,15 @@ class FakeBackendHandler(BaseHTTPRequestHandler):
                 ("Content-Security-Policy", "frame-ancestors 'none'"),
                 ("Set-Cookie", "sid=fake; Path=/; HttpOnly"),
             ])
+        elif self.path == "/page":
+            self._reply(200, self.PAGE_HTML, [
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("ETag", '"fake-etag"'),
+            ])
+        elif self.path == "/img/logo.png":
+            self._reply(200, self.PNG_BYTES, [("Content-Type", "image/png")])
+        elif self.path == "/api/token.lua":
+            self._reply(200, b"tok123", [("Content-Type", "text/plain")])
         elif self.path == "/redir":
             self._reply(302, b"", [("Location", "/home")])
         elif self.path == "/absredir":
@@ -259,6 +325,15 @@ class FakeBackendHandler(BaseHTTPRequestHandler):
             self._reply(302, b"", [("Location", "http://127.0.0.1:%d/home" % port)])
         elif self.path == "/home":
             self._reply(200, b"home page", [("Content-Type", "text/plain")])
+        else:
+            self._reply(404, b"nope")
+
+    def do_POST(self):
+        if self.path == "/login":
+            length = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(length) if length else b""
+            self._reply(200, b"login reached: " + data,
+                        [("Content-Type", "text/plain")])
         else:
             self._reply(404, b"nope")
 
@@ -595,6 +670,38 @@ class EndToEndTests(unittest.TestCase):
             "GET", "/tunnel/%d/absredir" % self.backend_port, cookie=cookie)
         self.assertEqual(status, 302)
         self.assertEqual(headers["location"], "/tunnel/%d/home" % self.backend_port)
+
+        # 网关：HTML 里逃出前缀的 URL 全部改写回来（光猫登录页实测三类）
+        prefix = "/tunnel/%d" % self.backend_port
+        status, headers, body = self.req(
+            "GET", prefix + "/page", cookie=cookie)
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertIn('href="%s/img/favicon.ico"' % prefix, text)
+        self.assertIn('href="css/login.css"', text)  # 普通相对引用不误改
+        self.assertIn("url(%s/img/login_title.gif)" % prefix, text)
+        self.assertIn('url("%s/img/abs.png")' % prefix, text)
+        self.assertIn("url(%s/img/bg.png)" % prefix, text)
+        self.assertIn('src="%s/img/logo.png"' % prefix, text)
+        self.assertIn('srcset="%s/img/logo.png 1x, img/logo2.png 2x"' % prefix,
+                      text)
+        self.assertIn('action="%s/login"' % prefix, text)
+        self.assertIn('"%s/api/token.lua"' % prefix, text)
+        self.assertNotIn("etag", headers)  # 正文改写后 ETag 必须丢弃
+
+        # 按改写后的路径经网关真能拿到图片字节
+        status, _, body = self.req(
+            "GET", prefix + "/img/logo.png", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, FakeBackendHandler.PNG_BYTES)
+
+        # 表单提交经网关能到达后端并拿到后端响应（登录链路）
+        status, _, body = self.req(
+            "POST", prefix + "/login",
+            form={"Username": "tester", "action": "login"}, cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn(b"login reached", body)
+        self.assertIn(b"tester", body)
 
         # 网关：SSH 后端 -> 友好页（给命令、不转发 SSH 横幅乱码）
         status, _, body = self.req(

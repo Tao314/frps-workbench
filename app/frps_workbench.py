@@ -540,6 +540,125 @@ def filter_csp(value):
     return "; ".join(kept)
 
 
+def resolve_backend_path(doc_path, rel):
+    """把相对引用按后端文档路径解析成后端绝对路径（.. 不越过根）。"""
+    if rel.startswith("/"):
+        raw = rel
+    else:
+        base = doc_path or "/"
+        if not base.endswith("/"):
+            base = base.rsplit("/", 1)[0] + "/"
+        raw = base + rel
+    parts = []
+    for seg in raw.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(seg)
+    out = "/" + "/".join(parts)
+    if raw.endswith("/") and not out.endswith("/"):
+        out += "/"
+    return out
+
+
+_URL_ATTRS = (b"href", b"src", b"action", b"formaction", b"background",
+              b"poster", b"data", b"cite", b"longdesc")
+_ATTR_RE = re.compile(
+    rb"(?i)\b(" + b"|".join(_URL_ATTRS) + rb")(\s*=\s*)"
+    rb"(\"[^\"]*\"|'[^']*'|[^\s>]+)")
+_SRCSET_RE = re.compile(rb"(?i)\b(srcset)(\s*=\s*)(\"[^\"]*\"|'[^']*')")
+_CSS_URL_RE = re.compile(rb"url\(\s*([\"']?)(.*?)\1\s*\)")
+_SCRIPT_RE = re.compile(rb"(?is)(<script\b[^>]*>)(.*?)(</script\s*>)")
+_JS_STR_RE = re.compile(
+    rb"([\"'])((?:/(?!/))[A-Za-z0-9_\-.~%+]+(?:/[A-Za-z0-9_\-.~%+]*)+"
+    rb"(?:\?[A-Za-z0-9_\-.~%=&+]*)?)\1")
+_META_TAG_RE = re.compile(rb"(?is)<meta\b[^>]*>")
+_META_URL_RE = re.compile(rb"(?i)(url\s*=\s*)(/[^\"'>\s;]+)")
+
+
+def rewrite_html_urls(body, port, doc_path="/"):
+    """把后端 HTML 里会逃出网关前缀的 URL 改写回 /tunnel/<port>/ 下。
+
+    经实测（中兴光猫登录页）有三类逃逸：
+    - 属性里的绝对路径（href="/img/favicon.ico"）落到工作台根路径 404；
+    - 内联 <style>/style 里的 url(../img/...) 按文档 URL 解析会爬到前缀之上 404；
+    - <script> 字符串里的绝对路径（如登录前取 token 的 AJAX 地址）落到根路径
+      404，回调不触发 -> 表单根本不提交、登录不了。
+    相对引用（不带 ..）在前缀下本来就能对上，不动；协议相对 // 与
+    http(s):/data:/# 开头的也不动；已带前缀的不重复加。
+    只处理字节级 ASCII 路径，不解码正文，非 HTML 内容不要传进来。
+    """
+    prefix = tunnel_prefix(port).encode()
+
+    def prefixed(val):
+        if val.startswith(prefix + b"/") or val == prefix:
+            return val
+        return prefix + val
+
+    def attr_sub(m):
+        raw = m.group(3)
+        if raw[:1] in (b'"', b"'"):
+            quote, val = raw[:1], raw[1:-1]
+        else:
+            quote, val = b"", raw
+        if val.startswith(b"/") and not val.startswith(b"//"):
+            val = prefixed(val)
+        return m.group(1) + m.group(2) + quote + val + quote
+
+    def srcset_sub(m):
+        raw = m.group(3)
+        quote, val = raw[:1], raw[1:-1]
+        cands = []
+        for cand in val.split(b","):
+            cand = cand.strip()
+            if not cand:
+                continue
+            bits = cand.split(None, 1)
+            url = bits[0]
+            if url.startswith(b"/") and not url.startswith(b"//"):
+                url = prefixed(url)
+            cands.append(url + (b" " + bits[1] if len(bits) > 1 else b""))
+        return m.group(1) + m.group(2) + quote + b", ".join(cands) + quote
+
+    def css_url_sub(m):
+        quote, val = m.group(1), m.group(2).strip()
+        if not val or val.startswith((b"data:", b"http:", b"https:", b"//", b"#")):
+            return m.group(0)
+        if val.startswith(prefix + b"/"):
+            return m.group(0)
+        if val.startswith(b"/"):
+            new = prefixed(val)
+        else:
+            new = prefixed(resolve_backend_path(
+                doc_path, val.decode("utf-8", "replace")).encode())
+        return b"url(" + quote + new + quote + b")"
+
+    def script_sub(m):
+        def js_str_sub(sm):
+            val = sm.group(2)
+            if val.startswith(prefix + b"/"):
+                return sm.group(0)
+            return sm.group(1) + prefix + val + sm.group(1)
+        return m.group(1) + _JS_STR_RE.sub(js_str_sub, m.group(2)) + m.group(3)
+
+    def meta_sub(m):
+        tag = m.group(0)
+        if b"refresh" not in tag.lower():
+            return tag
+        return _META_URL_RE.sub(
+            lambda mm: mm.group(1) + prefixed(mm.group(2)), tag)
+
+    body = _ATTR_RE.sub(attr_sub, body)
+    body = _SRCSET_RE.sub(srcset_sub, body)
+    body = _CSS_URL_RE.sub(css_url_sub, body)
+    body = _SCRIPT_RE.sub(script_sub, body)
+    body = _META_TAG_RE.sub(meta_sub, body)
+    return body
+
+
 def is_upgrade_request(headers):
     upgrade = headers.get("Upgrade") or ""
     connection = headers.get("Connection") or ""
@@ -1260,10 +1379,13 @@ class Handler(BaseHTTPRequestHandler):
         headers = {}
         for key, value in self.headers.items():
             low = key.lower()
-            if low in HOP_BY_HOP or low in ("host", "content-length"):
+            if low in HOP_BY_HOP or low in ("host", "content-length",
+                                            "accept-encoding"):
                 continue
             headers[key] = value
         headers["Host"] = "%s:%d" % (target_host, port)
+        # 只要 identity 响应：HTML 要做 URL 重写，压缩过的正文改不了
+        headers["Accept-Encoding"] = "identity"
         conn = http.client.HTTPConnection(target_host, port, timeout=15)
         try:
             sock = socket.create_connection((target_host, port), timeout=15)
@@ -1288,11 +1410,27 @@ class Handler(BaseHTTPRequestHandler):
             return
         finally:
             conn.close()
+        # HTML 正文里的绝对路径 / ../ 引用会逃出网关前缀（资源 404、登录
+        # token 接口 404），改写回前缀下；只对无压缩的 text/html 做，
+        # 其他类型与压缩响应原样透传。改写后正文变了，ETag/Content-MD5
+        # 一并丢弃，Content-Length 本来就会按下发字节数重算。
+        rewritten = False
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        cenc = (resp.getheader("Content-Encoding") or "").lower()
+        if (self.command != "HEAD" and resp_body and "text/html" in ctype
+                and cenc in ("", "identity")):
+            new_body = rewrite_html_urls(
+                resp_body, port, upstream_path.split("?", 1)[0])
+            if new_body != resp_body:
+                resp_body = new_body
+                rewritten = True
         self.send_response(resp.status, resp.reason)
         sent_length = False
         for key, value in resp.getheaders():
             low = key.lower()
             if low in HOP_BY_HOP or low == "content-length":
+                continue
+            if rewritten and low in ("etag", "content-md5"):
                 continue
             if low == "x-frame-options":
                 continue
